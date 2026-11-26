@@ -1,0 +1,538 @@
+PEP: 9999
+Title: Adding OpenHarmony and HarmonyOS as supported platforms
+Author: TBD
+Discussions-To: TBD
+Status: Draft
+Type: Standards Track
+Created: 26-Nov-2026
+Python-Version: 3.16
+Post-History: TBD
+
+
+Abstract
+========
+
+This PEP proposes adding OpenHarmony, and the HarmonyOS operating system that
+is built on it, as a supported platform in CPython. The initial goal is to
+achieve Tier 3 support for Python 3.16. This PEP describes the technical aspects
+of the changes that are required to support OpenHarmony. It also describes the
+project management concerns related to adoption of OpenHarmony as a Tier 3
+platform.
+
+The approach closely follows :pep:`738` (Android) and :pep:`730` (iOS): Python
+is distributed as a library to be embedded in an application, built using the
+platform's official SDK, with a build script in ``Platforms/OpenHarmony``.
+
+
+Motivation
+==========
+
+OpenHarmony is an open source operating system hosted by the OpenAtom
+Foundation. HarmonyOS 5 and later ("HarmonyOS NEXT") is a commercial
+distribution of OpenHarmony which runs on hundreds of millions of phones,
+tablets, PCs, watches, cars and other devices. Unlike earlier versions of
+HarmonyOS, it no longer runs Android applications: native code must target the
+OpenHarmony ABI, using the OpenHarmony SDK (also distributed with DevEco
+Studio).
+
+Python is widely used to provide application logic, scientific and AI
+capabilities in mobile apps through embedding, as on Android and iOS. Today
+there is no way to do that on OpenHarmony without carrying an out-of-tree port.
+Several such ports already exist in community projects and in frameworks that
+target HarmonyOS (for example Qt for OpenHarmony and Flutter for
+OpenHarmony), and each repeats the same fixes. Upstream support would let
+those projects share one build of Python, and let package authors publish
+binary wheels with a standard platform tag.
+
+The OpenHarmony userspace is close to the platforms CPython already supports:
+
+* The kernel is Linux on OpenHarmony devices. HarmonyOS 6 and later devices
+  run Huawei's HongMeng kernel (``uname -s`` returns ``HarmonyOS``), which
+  provides a Linux-compatible system call ABI; the same binaries run on both.
+* The C library is based on musl, with a dynamic linker that, like Android's,
+  uses linker namespaces and does not let a ``dlopen``'ed library resolve
+  symbols from libraries loaded earlier with ``RTLD_GLOBAL``.
+* The compiler is Clang/LLVM, shipped in the SDK with a sysroot.
+* Applications are sandboxed, distributed as packages (HAP files), and embed
+  native code as shared libraries loaded through N-API, much as Android apps
+  load native code through JNI.
+
+So most of the work has already been done for Linux, musl and Android, and the
+remaining changes are small.
+
+
+Rationale
+=========
+
+General
+-------
+
+As on Android and iOS, the OpenHarmony port does not provide a ``python``
+command-line executable that end users run. It provides ``libpython`` and the
+standard library, which an app embeds using the existing
+:ref:`PyConfig <c-api:init-config>` API. An executable is still built, because
+it is needed by the build process and is useful for developers running Python
+on a device through ``hdc shell``.
+
+OpenHarmony vs HarmonyOS
+------------------------
+
+HarmonyOS 5+ shares OpenHarmony's native ABI, system headers and SDK, and the
+same binaries run on both. Python therefore treats them as one platform,
+identified as ``ohos`` (the name already used by the SDK, LLVM and Rust:
+``aarch64-unknown-linux-ohos``). Where code needs to tell them apart at runtime,
+it can use the device information APIs (see `Platform identification`_).
+
+OS versions
+-----------
+
+OpenHarmony identifies OS capabilities by an integer API level. The minimum
+supported API level will be **12**, which corresponds to OpenHarmony 5.0 and
+HarmonyOS 5.0, the first HarmonyOS release that requires native OpenHarmony
+apps. Like Android, this will be reviewed for each Python feature release.
+
+Unlike the Android NDK, the OpenHarmony toolchain has no compile-time macro for
+the target API level, so it is passed to ``configure`` in the environment
+variable ``OHOS_API_LEVEL``, and recorded in ``sysconfig`` with the same name.
+
+Development tools
+-----------------
+
+The OpenHarmony SDK runs on macOS, Linux and Windows. Like Android, Python will
+be built on macOS or Linux; Windows can be used to test it. The SDK's ``native``
+component contains a Clang toolchain (``native/llvm``) and a sysroot for all
+supported architectures, so no separate cross-compiler is needed.
+
+Architectures
+-------------
+
+==================  ==============  ===========================================
+GNU triplet         OHOS_ARCH       Use
+==================  ==============  ===========================================
+aarch64-linux-ohos  arm64-v8a       Phones, tablets, PCs and most devices.
+x86_64-linux-ohos   x86_64          Emulators on x86_64 hosts.
+==================  ==============  ===========================================
+
+32-bit ARM (``arm-linux-ohos``, ``armeabi-v7a``) is still used in some
+lightweight devices, but is not proposed for Tier 3 at this stage.
+
+Code signing
+------------
+
+HarmonyOS enforces code signing for all native code. A third-party app can
+only execute code that is in its signed HAP: on a retail device, running an
+executable from ``hdc shell`` fails with ``EACCES``, even from
+``/data/local/tmp``. This is similar to iOS, and has two consequences:
+
+* The test suite cannot be run from a shell; it must run inside a signed app
+  (see `Testing`_).
+* Extension modules must be packaged in the HAP's ``libs/<OHOS_ARCH>``
+  directory, where they are signed, rather than in the standard library
+  directory, which is extracted to the app's data directory at runtime.
+  Python finds them there because the testbed puts that directory on
+  ``sys.path``. A more complete solution, like the ``.fwork`` files used on
+  iOS, may be needed so that ``__file__`` and package-relative extension
+  modules work.
+
+OpenHarmony development boards and engineering devices with root access do not
+enforce this, which is useful for development but cannot be relied on.
+
+Embedding
+---------
+
+Apps use Python through a small N-API module written in C or C++, which links
+against ``libpython3.X.so`` and initializes the interpreter with ``PyConfig``.
+The standard library is stored in the app (for example as raw file resources)
+and copied to the app's file sandbox on first launch, because extension modules
+must be loaded from the file system.
+
+On Android, the C-level stdout and stderr are discarded inside apps, so Python
+redirects ``sys.stdout`` and ``sys.stderr`` to the system log. The same is true
+on OpenHarmony, so Python will redirect them to **HiLog**, the system log, using
+the public NDK function ``OH_LOG_Print`` and the tags ``python.stdout`` and
+``python.stderr``. As on Android, this only happens when ``sys.executable`` is
+empty, i.e. when Python is embedded.
+
+
+Specification
+=============
+
+Scope of work
+-------------
+
+The focus is on making the following work, and tested in CI:
+
+* A cross-compiled build of CPython for the architectures listed above, using
+  the official SDK, from a macOS or Linux machine.
+* A script, ``Platforms/OpenHarmony``, to build the dependencies, CPython, and
+  a release package, mirroring ``Platforms/Android``.
+* A testbed app, running the CPython test suite on an emulator or device, in
+  the same way as the Android testbed.
+
+Testing
+-------
+
+``Platforms/OpenHarmony/testbed`` is a minimal Stage-model app with an N-API
+module that starts Python on a background thread with ``PyConfig``, passing
+it a command line received from ``aa start --ps args``. ``Platforms/OpenHarmony
+test`` builds it with hvigor, installs it with ``hdc``, starts it, and streams
+HiLog until Python reports its exit code. As with the iOS testbed, the HAP has
+to be signed; a developer's automatically generated debug signature is enough.
+
+Linkage
+-------
+
+Python is built as a shared library, ``libpython3.X.so``, without a static
+library. The ``INSTSONAME`` is not versioned (as on Android), because HAP
+packaging only includes libraries whose names end with ``.so``. Extension
+modules are linked against ``libpython`` (``LIBPYTHON`` is non-empty), which is
+required because of the dynamic linker behavior described above. This also
+applies to third-party extension modules, via ``sysconfig``.
+
+Third-party libraries used by the standard library (bzip2, libffi, mpdecimal,
+OpenSSL, SQLite, xz, zstd) are built from source by the build script as static
+libraries and linked into the extension modules that use them. zlib is provided
+by the OS.
+
+Standard library
+----------------
+
+Unsupported modules
+~~~~~~~~~~~~~~~~~~~
+
+The following are not available, because the OS does not provide the
+underlying libraries: ``curses``, ``dbm.gnu``, ``dbm.ndbm``, ``readline``,
+``tkinter`` (and ``idlelib`` and ``turtle``), ``_uuid`` (the pure-Python
+fallback of ``uuid`` works).
+
+POSIX semaphores
+~~~~~~~~~~~~~~~~
+
+Apps cannot access ``/dev/shm``, so ``sem_open`` always fails. As on Android,
+``configure`` treats it as unavailable, so ``multiprocessing.synchronize``
+raises ``ImportError`` rather than failing at runtime.
+
+System call filtering
+~~~~~~~~~~~~~~~~~~~~~
+
+Apps run under a seccomp filter (`app.seccomp.policy
+<https://gitee.com/openharmony/startup_init/blob/master/services/modules/seccomp/seccomp_policy/app.seccomp.policy>`__)
+whose default action is to send ``SIGSYS``, which kills the whole app, rather
+than to return an error. Functions which would make such a system call are
+therefore treated as unavailable by ``configure``, so the corresponding
+Python functions do not exist: ``os.chroot``, ``os.setuid``, ``os.setgid``,
+``os.seteuid``, ``os.setegid``, ``os.setreuid``, ``os.setregid``,
+``os.setresuid``, ``os.setresgid``, ``os.setgroups``, ``os.initgroups``,
+``os.unshare``, ``os.setns``, ``socket.sethostname`` and
+``time.clock_settime`` (the last as on Android and iOS). The policy allows
+``setresuid()``, which ``seteuid()`` also uses, only if it changes no IDs.
+HarmonyOS devices return ``EPERM`` instead, but OpenHarmony kills the app.
+
+Locale and time zone names
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+As with other musl-based platforms, the C library has no locale data and
+``<libintl.h>`` is an empty stub, so ``locale`` grouping and collation, and
+``gettext`` via ``_locale``, are not available, and ``time.tzname`` may be
+empty.
+
+OpenHarmony's C library also differs from musl in two ways:
+
+* ``setlocale()`` changes a category's name even when it fails and returns
+  ``NULL``, so a later attempt to restore the saved name fails as well. On
+  OpenHarmony, ``locale.setlocale()`` restores the previous setting when the
+  call fails.
+* ``strftime("%Z")`` gives an empty string for the ``struct tm`` returned by
+  the C library's own ``gmtime()`` (whose ``tm_zone`` is ``"GMT"``), but not for
+  ``localtime()``.
+
+Process creation
+~~~~~~~~~~~~~~~~
+
+HarmonyOS does not allow third-party apps to create processes with ``fork``
+and ``exec``. As on iOS, ``subprocess``, ``os.fork``, ``os.spawn*`` and
+``multiprocessing`` with the ``fork`` and ``forkserver`` start methods are not
+expected to work, and the test suite will skip such tests. They are left
+available at the C level, because they do work for developers running Python
+from ``hdc shell``. ``subprocess`` uses ``/system/bin/sh`` as the shell, as on
+Android.
+
+``ctypes``
+~~~~~~~~~~
+
+``ctypes.pythonapi`` uses the shared ``libpython``. Unlike Android,
+``ctypes.util.find_library`` returns a bare file name such as ``"libc.so"``
+rather than a full path, so the dynamic linker resolves it within the app's
+linker namespace: loading ``/system/lib64/libc.so`` by its full path loads a
+second copy of the C library, which crashes. It returns names for the
+libraries which musl implements within libc (``c``, ``m``, ``dl``,
+``pthread``, ``rt``, ``util`` and ``xnet``), and for libraries found in
+``/system/lib64`` and its ``ndk``, ``platformsdk`` and ``chipset-sdk-sp``
+subdirectories.
+
+Platform identification
+-----------------------
+
+``sys``
+~~~~~~~
+
+``sys.platform`` will be ``"ohos"``. A new value is used, rather than
+``"linux"``, for the same reasons as Android in :pep:`738`: code that checks for
+``"linux"`` generally assumes a GNU/Linux userspace, a ``/bin/sh``, the
+freedesktop.org conventions, the ability to create processes, and ``manylinux``
+or ``musllinux`` binary compatibility, none of which hold on OpenHarmony. Code
+that only depends on the Linux kernel API can check for both, as the standard
+library already does for ``"android"``.
+
+The ``C`` macro ``__OHOS__``, defined by the SDK compiler, identifies the
+platform in C code.
+
+``platform``
+~~~~~~~~~~~~
+
+``platform.system()`` will return ``"HarmonyOS"`` on HarmonyOS devices with
+the HongMeng kernel (where this is the kernel's own name), and
+``"OpenHarmony"`` on devices with a Linux kernel. ``platform.release()`` will
+continue to return the kernel release.
+
+A future version may add ``platform.ohos_ver()``, returning the OS name
+(``"OpenHarmony"`` or ``"HarmonyOS"``), its version, the API level, and device
+information, using the ``deviceinfo.h`` APIs (``OH_GetOSFullName``,
+``OH_GetSdkApiVersion``, ``OH_GetBrand``, ``OH_GetProductModel``, ...). This is
+left out of the initial implementation, because these functions are only
+available to code linked against ``libdeviceinfo_ndk.z.so``.
+
+``os``
+~~~~~~
+
+``os.uname()`` will continue to return the kernel's values.
+
+``sysconfig``
+~~~~~~~~~~~~~
+
+``sysconfig.get_platform()`` will return ``ohos-<api_level>-<abi>``, where
+``<api_level>`` is the minimum API level Python was built for, and ``<abi>``
+is the OHOS_ARCH with hyphens replaced by underscores, for example
+``ohos-12-arm64_v8a``. The ``sysconfig`` data file is named
+``_sysconfigdata__ohos_aarch64-linux-ohos.py`` and the extension module suffix
+is ``.cpython-3X-aarch64-linux-ohos.so``.
+
+PyPI
+----
+
+Wheels for OpenHarmony will use the platform tag
+``ohos_<api_level>_<abi>``, e.g. ``ohos_12_arm64_v8a``, following the scheme
+used by Android in :pep:`738`. A wheel is compatible with an interpreter if its
+API level is less than or equal to the interpreter's. This requires a
+corresponding change to ``packaging`` and the wheel specification, which will be
+proposed separately once the platform is accepted.
+
+As on Android, the standard library's ``sysconfig`` data must give tools like
+``cibuildwheel`` and ``crossenv`` what they need to cross-compile packages. The
+build script provides an ``env`` command which prints the compiler environment
+for a given host.
+
+Packaging
+---------
+
+The ``package`` command of the build script produces an archive with
+``include/``, ``libs/<OHOS_ARCH>/`` and ``lib/python3.X/``, matching the layout
+that HAP modules and the hvigor build system use for prebuilt native libraries.
+These archives can be published alongside the other release files on
+python.org, but no installer or app distribution channel is proposed.
+
+
+Backwards Compatibility
+=======================
+
+Adding a new platform does not change behavior on existing platforms. The
+changes to the standard library add ``"ohos"`` to existing checks for
+``"linux"`` and ``"android"``.
+
+Projects that carry out-of-tree OpenHarmony patches which set ``sys.platform``
+to ``"linux"`` will need to update their checks.
+
+
+Security Implications
+=====================
+
+OpenHarmony apps run in a sandbox with a per-app user ID, mandatory access
+control, and code signing; native libraries must be packaged in the signed HAP.
+Python does not change this model. Apps that download and execute Python code
+at runtime are subject to the store's policies, as with other interpreters.
+
+The build script downloads dependency sources over HTTPS from their upstream
+release locations. Before the platform is declared Tier 3, the dependency
+builds should move to a separate repository producing reproducible, checksummed
+artifacts, as ``beeware/cpython-android-source-deps`` does for Android.
+
+
+How to Teach This
+=================
+
+The Python documentation will get a "Using Python on OpenHarmony" page, like
+the existing Android and iOS pages, covering how to embed Python in an app and
+how to build packages. ``Platforms/OpenHarmony/README.md`` documents how to
+build Python itself.
+
+
+Reference Implementation
+========================
+
+A proof-of-concept implementation is on the ``ohos-support`` branch, which:
+
+* teaches ``config.sub`` the ``ohos`` OS (to be upstreamed to GNU config);
+* adds ``aarch64/x86_64-linux-ohos`` to ``configure.ac`` and
+  ``Misc/platform_triplet.c``, with ``MACHDEP="ohos"`` and the Android-like
+  linkage described above;
+* adds ``OHOS_API_LEVEL`` to ``pyconfig.h`` and ``sysconfig``;
+* redirects ``sys.stdout``/``sys.stderr`` to HiLog (``Lib/_ohos_support.py``
+  and ``Python/pylifecycle.c``);
+* updates ``platform``, ``sysconfig``, ``os``, ``shutil``, ``subprocess``,
+  ``ctypes`` and ``multiprocessing`` for ``sys.platform == "ohos"``;
+* adds ``Platforms/OpenHarmony``, which builds the dependencies and CPython
+  using the SDK bundled with DevEco Studio or ``OHOS_SDK_HOME``.
+
+With the HarmonyOS 26.0.0 SDK (DevEco Studio 26) on macOS (Apple Silicon), it
+builds ``libpython3.16.so`` and 71 extension modules for
+``aarch64-linux-ohos``. They depend only on ``libc.so``, ``libz.so`` and
+``libhilog_ndk.z.so`` from the OS.
+
+On a rooted OpenHarmony device (Linux 6.1 kernel), run from ``hdc shell``:
+``ssl`` (OpenSSL 3.5.9), ``hashlib``, ``sqlite3``, ``ctypes``, ``decimal``
+(libmpdec), ``lzma``, ``bz2``, ``zlib``, ``compression.zstd``, ``threading``,
+``asyncio`` and ``subprocess`` all work, and ``sys.platform``,
+``platform.system()`` and ``sysconfig.get_platform()`` return the values
+specified above. A run of 28 test modules (9,983 tests) had 35 failures. They
+were caused by: ``sem_open`` (fixed as described above); test certificates
+being reported as "not yet valid" (under investigation); musl's lack of
+locale data and time zone names; tests which check for ``"linux"`` and need
+``"ohos"`` added; and tests which assume the interpreter is installed with its
+headers.
+
+On a retail HarmonyOS 7.0 device (HPR-W72, API 26, HongMeng Kernel 1.13.0), the
+interpreter cannot be run from ``hdc shell`` because of code signing, so the
+tests were run in the testbed app. Before the system call filtering described
+above was taken into account, the app was killed by ``SIGSYS`` in ``test_os``
+and ``test_time``. With it, and with the test suite changes below, a run of 68
+test files (11,311 tests, 1,247 skipped) passed in under 4 minutes.
+
+The full test suite (``-m test -W -uall``) then passed: 562 of 564 test files
+ran (47,736 tests, 4,677 skipped) in under 20 minutes. 134 files were skipped,
+mostly for lack of subprocesses, ``curses``, ``readline`` and Tk. Two were
+not run because ``-uall`` doesn't enable the ``xpickle`` and
+``extralargefile`` resources. Getting there also needed ``test_venv`` to be
+skipped, as on Android and iOS, because it needs ``sys.executable``, and a
+fix for an existing bug which affects all platforms: ``test_pdb``'s
+``PdbTestColorize`` left ``pdb``'s ``SIGINT`` handler installed, which breaks
+``test_signal`` when it runs later in the same process.
+
+The full test suite also passes on the HarmonyOS 7.0 emulator (arm64, API 26)
+which comes with DevEco Studio 26, using the same build: 562 of 564 test files
+ran (47,736 tests, 4,680 skipped) in 13 minutes. Unlike retail devices, the
+emulator runs a Linux 5.10 kernel, so ``platform.system()`` returns
+``"OpenHarmony"`` there. Its sandbox also denies
+``socket.if_nametoindex()`` and ``socket.if_indextoname()``, as SELinux does
+on Android, so the tests which need them are skipped when that happens. The
+emulator can be started without a physical device, so it is suitable for CI.
+
+The test suite was also run on an OpenHarmony 7.0 image for QEMU (arm64
+``virt``, OpenHarmony 7.0.0.39, API 26, Linux 6.6), with the testbed signed by
+a development certificate that the image accepts. This found that the
+OpenHarmony seccomp policy kills the app for ``os.seteuid(0)``, which led to
+the change described above. With that change, 562 of 564 test files ran
+(47,736 tests, 4,286 skipped) in 14 minutes, and all but two passed:
+``test_ssl`` and ``test_httpservers``. Four tests failed because they got
+``OSError(EINVAL)`` instead of ``ssl.SSLError``. ``_ssl`` decides between the
+two using ``errno``, and the image's kernel is built without
+``CONFIG_ANON_VMA_NAME``. Each ``malloc()`` call then leaves ``errno`` set to
+``EINVAL``, because musl's ``malloc()`` names its memory with a ``prctl()`` call
+that fails. The same tests pass on devices and on the DevEco emulator, so the
+fix belongs in the QEMU image's kernel configuration.
+
+The test suite changes were:
+
+* ``test.support`` gains ``is_ohos``, which disables ``has_fork_support`` and
+  ``has_subprocess_support`` as on Android, and ``linked_to_musl()`` is true on
+  OpenHarmony, so existing musl skips apply (locale grouping and collation,
+  and ``strftime("%Z")`` for a ``struct tm`` not created by the C library).
+* Tests which need features denied by the app sandbox skip when they are
+  unavailable: symbolic links, pseudo-terminals (``os.openpty`` and
+  ``os.forkpty`` are treated as unavailable, as is ``/dev/ptmx``), UDP-Lite
+  sockets, and ``pwd`` entries for the app's user.
+* Some ``"linux"`` and ``"android"`` checks gain ``"ohos"``.
+* A few tests are skipped because of HongMeng kernel behaviour which differs
+  from Linux: a trailing slash is ignored when creating a file,
+  ``timerfd_gettime`` doesn't report the interval of a disarmed timer, opening
+  a FIFO with ``O_APPEND`` fails with ``EACCES``, a zeroed ``ITIMER_VIRTUAL``
+  is not disarmed, ``SIGPROF`` is not delivered for ``ITIMER_PROF``,
+  ``/proc/PID`` file descriptors are not accepted as pidfds, ``F_NOTIFY`` and
+  ``F_SETOWN_EX`` are not supported, and the ``FICLONE`` ioctl fails with
+  ``ENOTTY`` (which ``pathlib`` now treats as "not supported").
+* The testbed ships the headers and the ``config-*`` directory, as on Android.
+  Before initializing Python, it also:
+
+  * removes the default POSIX ACL from the directory where the tests create
+    files. Every app data directory has one, so new files and directories
+    get the ACL's permissions and ignore the umask, as on Linux;
+  * restores the default ``SIGINT`` action, because the app framework installs
+    its own handler, which would stop Python from installing
+    ``signal.default_int_handler``;
+  * blocks the signals which the tests send to their own process (``SIGINT``,
+    ``SIGALRM``, ``SIGUSR1``, ``SIGUSR2``, ``SIGVTALRM`` and ``SIGPROF``) in
+    all of the app's other threads. Python runs on a thread of its own, but
+    the tests expect these signals to be handled by that thread, either
+    before ``os.kill()`` returns or by interrupting a blocking system call.
+    The kernel may otherwise deliver them to any of the app's threads.
+
+Remaining work before Tier 3:
+
+* ``x86_64-linux-ohos`` validation on an x86_64 emulator.
+* A CI job which runs the test suite on the emulator, a buildbot, and a core
+  developer to sponsor the platform as required by :pep:`11`.
+* Upstreaming ``ohos`` to GNU ``config.sub``.
+
+
+Rejected Ideas
+==============
+
+Using ``sys.platform == "linux"``
+---------------------------------
+
+This would make the port smaller, but would make many ``"linux"`` checks in the
+standard library and third-party code wrong, and would make ``linux`` wheel
+tags appear compatible when they are not. Android made the same choice for the
+same reasons.
+
+Using separate platforms for OpenHarmony and HarmonyOS
+------------------------------------------------------
+
+The two have the same ABI and SDK, and binaries built for one run on the
+other. Splitting them would double the build matrix and wheel tags for no
+benefit. Code which needs to tell them apart can do so at runtime.
+
+Reusing the Android port
+------------------------
+
+Earlier HarmonyOS releases could run Android apps, but HarmonyOS 5 and later
+cannot. The C library (musl rather than Bionic), the logging API (HiLog rather
+than logcat), the packaging (HAP rather than APK) and the app framework (ArkTS
+and N-API rather than Java and JNI) are all different.
+
+
+Open Issues
+===========
+
+* Should the minimum API level be 12, or a later version which is more common
+  in the field when Python 3.16 is released?
+* Should ``platform.system()`` return ``"HarmonyOS"`` on HarmonyOS devices,
+  rather than ``"OpenHarmony"`` everywhere?
+* Is ``ohos`` acceptable as a wheel platform tag prefix to the packaging
+  community?
+
+
+Copyright
+=========
+
+This document is placed in the public domain or under the
+CC0-1.0-Universal license, whichever is more permissive.
